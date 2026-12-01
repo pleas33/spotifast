@@ -287,6 +287,8 @@ pub struct Settings {
     /// `spotify:local:` songs play from; `None` plays none.
     pub local_files_folder: Option<String>,
     pub theme: ThemeChoice,
+    /// A Spicetify theme, drawn in place of the theme above.
+    pub spice: Option<crate::spice::Choice>,
     /// The interface language; older files without it follow the system.
     pub language: LanguageChoice,
     /// Filename selected from the local themes directory.
@@ -363,7 +365,8 @@ pub struct Settings {
     /// macOS: keep Spotifast in the Dock and Cmd-Tab. Off makes it a
     /// menu-bar app, whose menu-bar icon is the way back (#837).
     pub mac_show_in_dock: bool,
-    /// Ask GitHub once a day whether a newer release exists.
+    /// Ask GitHub once a day whether a newer release exists. Off in this
+    /// fork: an official release would replace it and its themes.
     pub check_for_updates: bool,
     /// A newer release on the same major version downloads in the
     /// background and installs at the next start (fastframe-update's
@@ -394,7 +397,7 @@ pub struct Settings {
     /// Windows and X11: keep a taskbar button while the Winamp window is visible.
     pub winamp_show_taskbar: bool,
     /// Windows and Linux: draw Spotifast's own title bar and window buttons
-    /// instead of the desktop frame.
+    /// instead of the desktop frame. On by default on Windows.
     pub custom_titlebar: bool,
     /// Skin file or folder name. `None` selects the built-in skin.
     pub skin: Option<String>,
@@ -510,6 +513,7 @@ impl Default for Settings {
             audio_cache: true,
             audio_cache_mb: 1024,
             theme: ThemeChoice::System,
+            spice: None,
             language: LanguageChoice::System,
             custom_theme: None,
             custom_theme_cache: None,
@@ -541,8 +545,8 @@ impl Default for Settings {
             tray_icon: TrayIcon::Colour,
             mac_notch_widget: false,
             mac_show_in_dock: true,
-            check_for_updates: true,
-            update_automatically: true,
+            check_for_updates: false,
+            update_automatically: false,
             newest_run: None,
             pinned_contexts: Vec::new(),
             liked_songs_pinned: true,
@@ -552,7 +556,7 @@ impl Default for Settings {
             zoom: 1.0,
             winamp_window: false,
             winamp_show_taskbar: true,
-            custom_titlebar: false,
+            custom_titlebar: cfg!(windows),
             // New installs open the mini player in our own wide skin; a file
             // that says null keeps the classic one it chose.
             skin: Some(crate::skin::WIDE.into()),
@@ -608,6 +612,9 @@ impl Settings {
     /// The one palette shown whatever the system's appearance: a chosen
     /// palette file, or Omarchy's while Follow system follows it.
     pub(crate) fn fixed_palette(&self) -> Option<crate::theme::Palette> {
+        if let Some((palette, _)) = self.spice_theme() {
+            return Some(palette);
+        }
         let theme = if self.custom_theme.is_some() {
             self.custom_theme_cache.as_ref()
         } else if self.theme == ThemeChoice::System {
@@ -616,6 +623,11 @@ impl Settings {
             None
         };
         theme.map(|theme| theme.palette)
+    }
+
+    /// The chosen Spicetify theme's colors and look.
+    pub(crate) fn spice_theme(&self) -> Option<(crate::theme::Palette, crate::spice::Active)> {
+        self.spice.as_ref().and_then(crate::spice::Choice::resolve)
     }
 
     /// The palette to show while the system is `dark` or light: the fixed

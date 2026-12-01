@@ -4,6 +4,12 @@
 
 <h1 align="center">Spotifast</h1>
 
+This fork of [crmne/spotifast](https://github.com/crmne/spotifast) adds Spicetify themes (Settings → Appearance)
+from [spicetify-themes](https://github.com/spicetify/spicetify-themes). It is unofficial, and the download links
+below are for the original app. To build this one:
+
+    cargo build --release --no-default-features --features soloist-native-audio
+
 <p align="center"><strong>Spotify, native and fast.</strong><br>A lightweight music app for Linux, macOS, and Windows.</p>
 
 <p align="center">

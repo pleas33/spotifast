@@ -166,6 +166,66 @@ pub(super) fn filtered_note(
     }
 }
 
+/// The Spicetify theme and, under it, the theme's color scheme.
+fn spice_picker(app: &mut App, ui: &mut egui::Ui, title: &str) {
+    use crate::spice::{Choice, THEMES};
+    let none = gettext(app.locale, "None");
+    let chosen = app.settings.spice.clone();
+    let theme = chosen
+        .as_ref()
+        .and_then(|choice| crate::spice::theme(&choice.theme));
+    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+        let width = 200.0_f32.min(ui.available_width());
+        let selected = theme.map_or(none.as_ref(), |theme| theme.name);
+        let response = egui::ComboBox::from_id_salt("spice_theme")
+            .selected_text(selected)
+            .width(width)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(theme.is_none(), none.as_ref())
+                    .clicked()
+                {
+                    app.actions.push(Action::SetSpiceTheme(None));
+                }
+                for each in THEMES.iter() {
+                    let wearing = theme.is_some_and(|theme| theme.name == each.name);
+                    if ui.selectable_label(wearing, each.name).clicked() && !wearing {
+                        app.actions
+                            .push(Action::SetSpiceTheme(Some(Choice::first(each))));
+                    }
+                }
+            });
+        response.response.widget_info(|| {
+            let mut info =
+                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), title);
+            info.current_text_value = Some(selected.to_owned());
+            info
+        });
+        let (Some(theme), Some(choice)) = (theme, chosen.as_ref()) else {
+            return;
+        };
+        let Some(current) = theme.scheme(&choice.scheme) else {
+            return;
+        };
+        egui::ComboBox::from_id_salt("spice_scheme")
+            .selected_text(current.name.as_str())
+            .width(width)
+            .show_ui(ui, |ui| {
+                for scheme in &theme.schemes {
+                    if ui
+                        .selectable_label(scheme.name == current.name, &scheme.name)
+                        .clicked()
+                    {
+                        app.actions.push(Action::SetSpiceTheme(Some(Choice {
+                            theme: theme.name.to_owned(),
+                            scheme: scheme.name.clone(),
+                        })));
+                    }
+                }
+            });
+    });
+}
+
 /// `filtered_row` for a control that needs `control_width` points.
 fn filtered_row_sized(
     ui: &mut egui::Ui,
@@ -1207,6 +1267,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // Follow system's own light and dark palettes. Omarchy's palette already
     // follows the desktop, so they are offered only without it.
     let show_pair = app.settings.custom_theme.is_none()
+        && app.settings.spice.is_none()
         && app.settings.theme == ThemeChoice::System
         && !app.custom_themes.follows_omarchy();
     let pair_row = |base: fastframe_theme::Base| {
@@ -1319,6 +1380,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ),
         pair_row(fastframe_theme::Base::Light),
         pair_row(fastframe_theme::Base::Dark),
+        RowText::new(
+            gettext(locale, "Spicetify theme"),
+            gettext(
+                locale,
+                "Community themes redrawn natively. Choosing one replaces the theme above.",
+            ),
+        ),
     ];
     for index in [8, 9, 10] {
         appearance_rows[index].available &= visualizers;
@@ -1339,12 +1407,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 theme_buttons_width,
                 |ui| {
                     ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                        let selected = app
-                            .settings
-                            .custom_theme
-                            .as_deref()
-                            .map(|filename| fastframe_theme::display_name(filename).into())
-                            .unwrap_or_else(|| app.settings.theme.label(locale));
+                        let selected =
+                            app.settings
+                                .spice
+                                .as_ref()
+                                .map(|choice| choice.theme.clone().into())
+                                .or_else(|| {
+                                    app.settings.custom_theme.as_deref().map(|filename| {
+                                        fastframe_theme::display_name(filename).into()
+                                    })
+                                })
+                                .unwrap_or_else(|| app.settings.theme.label(locale));
                         let response = egui::ComboBox::from_id_salt("appearance_theme")
                             .selected_text(selected.as_ref())
                             .width(200.0_f32.min(ui.available_width()))
@@ -1352,7 +1425,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 for choice in ThemeChoice::ALL {
                                     if ui
                                         .selectable_label(
-                                            app.settings.custom_theme.is_none()
+                                            app.settings.spice.is_none()
+                                                && app.settings.custom_theme.is_none()
                                                 && app.settings.theme == choice,
                                             choice.label(locale).as_ref(),
                                         )
@@ -1432,6 +1506,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     pair_picker(app, ui, base, &row.title);
                 });
             }
+            filtered_row(
+                ui,
+                &palette,
+                &needle,
+                &appearance,
+                &appearance_rows[13],
+                |ui| spice_picker(app, ui, &appearance_rows[13].title),
+            );
             filtered_row(
                 ui,
                 &palette,

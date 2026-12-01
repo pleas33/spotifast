@@ -1724,6 +1724,17 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.settings.theme = crate::settings::ThemeChoice::Dark;
                 app.actions.push(Action::SettingsChanged);
             }
+            // `spice=THEME/SCHEME` wears a Spicetify theme.
+            surface if surface.starts_with("spice=") => {
+                let (theme, scheme) = surface["spice=".len()..]
+                    .split_once('/')
+                    .unwrap_or((&surface["spice=".len()..], ""));
+                app.settings.spice = Some(crate::spice::Choice {
+                    theme: theme.to_owned(),
+                    scheme: scheme.to_owned(),
+                });
+                app.actions.push(Action::SettingsChanged);
+            }
             // Settings filtered down to the skin cards.
             "settings-skins" => {
                 app.winamp.demo_settings_filter = Some("Mini player".into());

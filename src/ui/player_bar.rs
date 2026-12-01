@@ -6,6 +6,7 @@ use crate::app::{App, NowPlaying};
 use crate::i18n::gettext;
 use crate::model::{Action, DragTrack, Page};
 use crate::player::RepeatMode;
+use crate::spice::{BarFill, Cover, Panes, paint};
 use crate::theme::{self, Icon};
 use crate::util;
 
@@ -44,22 +45,56 @@ pub(crate) fn end_tint_session(ctx: &egui::Context) {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let page = app.palette;
+    match crate::spice::active() {
+        Some(active) => super::in_region(
+            app,
+            active.colors.player,
+            active.colors.player_text,
+            |app| bar(app, ui, page.window),
+        ),
+        None => bar(app, ui, page.window),
+    }
+}
+
+fn bar(app: &mut App, ui: &mut egui::Ui, page: Color32) {
     let palette = app.palette;
     let fill = eased_fill(ui.ctx(), palette.panel, app.now_playing_tint());
-    egui::Panel::bottom("player-bar")
-        .exact_size(theme::PLAYER_BAR_HEIGHT)
+    let response = egui::Panel::bottom("player-bar")
+        .exact_size(theme::player_bar_height())
         .resizable(false)
         .show_separator_line(false)
-        .frame(
+        .frame(paint::pane(
             Frame::new()
                 .fill(fill)
                 .inner_margin(Margin::symmetric(16, 0)),
-        )
+        ))
         .show(ui, |ui| {
             let rect = ui.max_rect();
             let now = app.now_playing();
             // The whole bar, margins included, behind everything else.
             let behind = rect.expand2(vec2(16.0, 0.0));
+            let spice = crate::spice::active();
+            if let Some(active) = spice {
+                theme::apply_local(ui, &palette);
+                let colors = active.colors;
+                match active.look.bar_fill {
+                    BarFill::Flat => {}
+                    BarFill::Fade => paint::gradient(ui.painter(), behind, page, fill),
+                    BarFill::Glow => paint::across(
+                        ui.painter(),
+                        behind,
+                        fill,
+                        super::blend(fill, app.palette.accent, 0.18),
+                    ),
+                    BarFill::Gradient => paint::gradient(
+                        ui.painter(),
+                        behind,
+                        colors.gradient_top,
+                        colors.gradient_bottom,
+                    ),
+                }
+            }
             if visualizer(app, ui, behind, now.as_ref()) {
                 theme::visualiser_frame(ui.ctx(), app.visualiser_fps());
             }
@@ -87,11 +122,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.actions.push(Action::CyclePlayerBarVis);
                 }
             }
-            ui.painter().hline(
-                rect.x_range(),
-                rect.top() + 0.5,
-                egui::Stroke::new(1.0, palette.outline),
-            );
+            let rule = spice.and_then(|active| active.colors.player_line);
+            let panes = crate::spice::look().panes;
+            if rule.is_some() || matches!(panes, Panes::Flush) {
+                ui.painter().hline(
+                    behind.x_range(),
+                    rect.top() + 0.5,
+                    egui::Stroke::new(1.0, rule.unwrap_or(palette.outline)),
+                );
+            }
             let width = rect.width();
             let side = (width * 0.3).clamp(200.0, 420.0);
             let cy = rect.center().y;
@@ -106,7 +145,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             // is sized to its content and centred on the bar's midline.
             now_playing_block(app, ui, left, now.as_ref());
 
-            transport(app, ui, now.as_ref(), center);
+            let edge = crate::spice::look().progress_on_edge.then_some(behind);
+            transport(app, ui, now.as_ref(), center, edge);
 
             let right_band =
                 Rect::from_min_size(pos2(rect.right() - side, cy - 15.0), vec2(side, 30.0));
@@ -118,6 +158,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let transport_right = center.center().x + transport_width() / 2.0;
             extras(app, &mut right_ui, now.as_ref(), transport_right);
         });
+    paint::pane_edges(ui, response.response.rect, "Playing", paint::Edge::Top);
 }
 
 /// Draws the chosen spectrum or waveform of the song playing on this
@@ -450,6 +491,11 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
         return;
     };
 
+    let look = crate::spice::look();
+    let radius = match look.cover {
+        Cover::Plain => 6.0,
+        Cover::Spinning | Cover::Ringed => cover_rect.width() / 2.0,
+    };
     super::widgets::playing_cover(
         ui,
         &palette,
@@ -457,8 +503,17 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
         "player-bar",
         app.small_art(now, cover_rect.width()),
         cover_rect,
-        6.0,
+        radius,
     );
+    match look.cover {
+        Cover::Plain => {}
+        Cover::Spinning => {
+            let turning = now.playing && !app.motion.reduced();
+            paint::spin(ui, "player-bar", cover_rect, turning);
+            paint::spindle(ui.painter(), cover_rect, palette.panel);
+        }
+        Cover::Ringed => paint::dotted_ring(ui.painter(), cover_rect, palette.accent),
+    }
     let song = app.now_playing_item();
     let drag_sense = if song.is_some() {
         Sense::click_and_drag()
@@ -528,8 +583,20 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     );
     text_ui.set_clip_rect(info_rect.intersect(ui.clip_rect()));
     text_ui.spacing_mut().item_spacing.y = 2.0;
-    let title_response = theme::link(&mut text_ui, &now.title, theme::medium(14.0), palette.text)
+    let pill = look
+        .title_pill
+        .then(|| text_ui.painter().add(egui::Shape::Noop));
+    let title_color = if look.title_pill {
+        Color32::WHITE
+    } else {
+        palette.text
+    };
+    let title_response = theme::link(&mut text_ui, &now.title, theme::medium(14.0), title_color)
         .interact(drag_sense);
+    if let Some(pill) = pill {
+        let rect = title_response.rect.expand2(vec2(4.0, 1.0));
+        text_ui.painter().set(pill, paint::title_pill(rect));
+    }
     if title_response.clicked() {
         if let Some(id) = &now.album_id {
             app.actions.push(Action::Open(Page::Album(id.clone())));
@@ -712,7 +779,13 @@ fn transport_width() -> f32 {
     TRANSPORT_WIDTHS.iter().sum::<f32>() + TRANSPORT_GAP * 4.0
 }
 
-fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region: Rect) {
+fn transport(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    now: Option<&NowPlaying>,
+    region: Rect,
+    edge: Option<Rect>,
+) {
     let palette = app.palette;
     // Everything here is placed with explicit rects: egui's implicit rows
     // centre each widget in the row height known when it is added, which
@@ -723,7 +796,8 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     // above the bar's midline and the progress row 23px below it. Measured
     // on screen this puts equal breathing room above and beneath the
     // cluster.
-    let cy = region.center().y - 8.0;
+    // With the seek bar on the bar's edge, the buttons take its middle.
+    let cy = region.center().y - if edge.is_some() { 0.0 } else { 8.0 };
     let enabled = now.is_some_and(|now| now.can_control) || app.is_connected();
     let playing = now.is_some_and(|now| now.playing);
     let loading = now.is_some_and(|now| now.loading);
@@ -878,8 +952,11 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
 
     // Progress row, just below the buttons (disc bottom + 6px gap + half of
     // the time text's line height).
-    let row_cy = cy + 31.0;
-    let slider_width = (region.width() - 120.0).clamp(120.0, 620.0);
+    let row_cy = edge.map_or(cy + 31.0, |bar| bar.top() + 7.0);
+    let slider_width = edge.map_or_else(
+        || (region.width() - 120.0).clamp(120.0, 620.0),
+        |bar| bar.width() - 24.0,
+    );
     let (position, duration) = now
         .map(|now| (now.position_ms, now.duration_ms))
         .unwrap_or((0, 0));
@@ -893,15 +970,17 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         palette.dim
     };
     let slider_left = region.center().x - slider_width / 2.0;
-    ui.painter().text(
-        pos2(slider_left - 8.0, row_cy),
-        egui::Align2::RIGHT_CENTER,
-        util::format_duration_ms(shown_position),
-        theme::regular(11.5),
-        time_color,
-    );
-    let slider_rect =
-        Rect::from_center_size(pos2(region.center().x, row_cy), vec2(slider_width, 16.0));
+    if edge.is_none() {
+        ui.painter().text(
+            pos2(slider_left - 8.0, row_cy),
+            egui::Align2::RIGHT_CENTER,
+            util::format_duration_ms(shown_position),
+            theme::regular(11.5),
+            time_color,
+        );
+    }
+    let slider_center = edge.map_or(region.center().x, |bar| bar.center().x);
+    let slider_rect = Rect::from_center_size(pos2(slider_center, row_cy), vec2(slider_width, 12.0));
     let mut slider_ui = ui.new_child(
         UiBuilder::new()
             .max_rect(slider_rect)
@@ -931,13 +1010,15 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         }
         SliderEvent::None => {}
     }
-    ui.painter().text(
-        pos2(slider_left + slider_width + 8.0, row_cy),
-        egui::Align2::LEFT_CENTER,
-        util::format_duration_ms(duration),
-        theme::regular(11.5),
-        time_color,
-    );
+    if edge.is_none() {
+        ui.painter().text(
+            pos2(slider_left + slider_width + 8.0, row_cy),
+            egui::Align2::LEFT_CENTER,
+            util::format_duration_ms(duration),
+            theme::regular(11.5),
+            time_color,
+        );
+    }
 }
 
 /// What the right of the bar always holds, in points: the volume slider and

@@ -240,6 +240,17 @@ pub const COMPACT_ROW_HEIGHT: f32 = 48.0;
 /// The compact track list: one line, no cover.
 pub const THIN_ROW_HEIGHT: f32 = 36.0;
 pub const PLAYER_BAR_HEIGHT: f32 = 88.0;
+
+/// The room the player bar takes, with the theme's height and margins.
+pub fn player_bar_height() -> f32 {
+    let look = crate::spice::look();
+    let margins = match look.panes {
+        crate::spice::Panes::Titled => f32::from(crate::spice::paint::PANE_GAP) * 2.0,
+        crate::spice::Panes::Floating(gap) => f32::from(gap / 2) * 2.0,
+        crate::spice::Panes::Flush | crate::spice::Panes::Lined(_) => 0.0,
+    };
+    f32::from(look.player_height) + margins
+}
 /// The narrowest either right-hand panel goes. The queue and the lyrics
 /// take the same edge and swap places there, so a width that suits one
 /// has to suit the other, or the window would jump on the swap.
@@ -304,7 +315,8 @@ pub fn text_rendering() -> fastframe_text::TextRendering {
 
 /// Install fonts, icons, and the base style once.
 pub fn install(ctx: &egui::Context) {
-    install_fonts(ctx);
+    install_fonts(ctx, crate::spice::look().face);
+    ctx.add_plugin(crate::spice::paint::Restyle);
     egui_extras::install_image_loaders(ctx);
     fastframe_icons::install::<Icon>(ctx);
     fastframe_titlebar::install(ctx);
@@ -431,11 +443,25 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
 /// (so every emoji wears the same style, ahead of egui's own pair), then the
 /// installed faces for the scripts Inter lacks, drawn the way the desktop
 /// renders text.
-fn install_fonts(ctx: &egui::Context) {
+/// Swaps the interface face when a theme asks for another one.
+pub fn use_face(ctx: &egui::Context, face: crate::spice::Face) {
+    let installed = ctx.data(|data| data.get_temp::<crate::spice::Face>(face_id()));
+    if installed.unwrap_or_default() != face {
+        install_fonts(ctx, face);
+    }
+}
+
+fn face_id() -> egui::Id {
+    egui::Id::new("spice-face")
+}
+
+fn install_fonts(ctx: &egui::Context, face: crate::spice::Face) {
+    ctx.data_mut(|data| data.insert_temp(face_id(), face));
     let emoji = egui::FontData::from_static(include_bytes!("../assets/fonts/NotoEmoji.ttf"));
     let mut fonts = fastframe_fonts::FontSetup::default()
         .companion("noto_emoji", std::sync::Arc::new(emoji))
         .definitions();
+    crate::spice::paint::add_face(&mut fonts, face);
     text_rendering().apply_to(&mut fonts);
     ctx.set_fonts(fonts);
 }
@@ -674,7 +700,12 @@ pub fn circle_button(
         let grow = if hovered { 1.05 } else { 1.0 };
         let radius = diameter / 2.0 * grow;
         let fill = if hovered { fill_hover } else { fill };
-        ui.painter().circle_filled(rect.center(), radius, fill);
+        if crate::spice::look().corners == crate::spice::Corners::Square {
+            let square = egui::Rect::from_center_size(rect.center(), Vec2::splat(radius * 1.8));
+            ui.painter().rect_filled(square, 0.0, fill);
+        } else {
+            ui.painter().circle_filled(rect.center(), radius, fill);
+        }
         let icon_size = diameter * 0.46;
         let offset = play_glyph_offset(icon, icon_size);
         let icon_rect =
@@ -1019,8 +1050,17 @@ pub fn link(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// A heading as the theme cases it.
+pub fn heading(label: &str) -> Cow<'_, str> {
+    if crate::spice::look().uppercase_titles {
+        Cow::Owned(label.to_uppercase())
+    } else {
+        Cow::Borrowed(label)
+    }
+}
+
 pub fn section_title(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {
-    text(ui, label, bold(17.0), palette.text)
+    text(ui, heading(label), bold(17.0), palette.text)
 }
 
 pub fn subtle(ui: &mut egui::Ui, palette: &Palette, label: &str) -> Response {

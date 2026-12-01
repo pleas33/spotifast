@@ -76,7 +76,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         lyrics::immersive_click(app, ui);
         devices::popup(app, ctx);
         dialogs::show(app, ctx);
-        toasts(app, ctx, theme::PLAYER_BAR_HEIGHT + 16.0);
+        toasts(app, ctx, theme::player_bar_height() + 16.0);
         return;
     }
     if titlebar_spans_window(cfg!(target_os = "macos"), fastframe_titlebar::enabled()) {
@@ -91,12 +91,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ),
         );
     }
+    backdrop(ui);
     player_bar::show(app, ui);
     if app.lyrics_fullscreen.is_some() {
         lyrics::fullscreen(app, ui);
     } else {
         if app.settings.sidebar_visible {
-            sidebar::show(app, ui);
+            if let Some(active) = crate::spice::active() {
+                let colors = active.colors;
+                in_region(app, app.palette.panel, colors.sidebar_text, |app| {
+                    sidebar::show(app, ui);
+                });
+            } else {
+                sidebar::show(app, ui);
+            }
         }
         if app.show_queue_panel {
             queue::side_panel(app, ui);
@@ -114,9 +122,37 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     dialogs::show(app, ctx);
     update::show(app, ctx);
     widgets::drag_ghost(ctx, &app.palette, app.locale);
-    toasts(app, ctx, theme::PLAYER_BAR_HEIGHT + 16.0);
+    toasts(app, ctx, theme::player_bar_height() + 16.0);
     caption_buttons(ui, &app.palette, app.locale);
     fastframe_titlebar::resize(ui);
+}
+
+/// What a theme puts behind every pane.
+fn backdrop(ui: &egui::Ui) {
+    use crate::spice::{Panes, paint};
+    let Some(active) = crate::spice::active() else {
+        return;
+    };
+    let rect = ui.max_rect();
+    if active.look.stars {
+        paint::sky(ui.painter(), rect, &active.colors);
+    } else if matches!(active.look.panes, Panes::Titled | Panes::Floating(_)) {
+        ui.painter().rect_filled(rect, 0.0, active.colors.page);
+    }
+}
+
+/// Draws part of the window in the colors that read on `background`, for
+/// themes whose sidebar or player bar differ from the page.
+pub(crate) fn in_region(
+    app: &mut App,
+    background: Color32,
+    text: Color32,
+    draw: impl FnOnce(&mut App),
+) {
+    let page = app.palette;
+    app.palette = crate::spice::region_palette(page, background, text);
+    draw(app);
+    app.palette = page;
 }
 
 /// The main window's narrowest width with these panels open: their least
@@ -304,8 +340,8 @@ fn page_tint(app: &mut App) -> Option<Color32> {
 fn central(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let tint = page_tint(app);
-    egui::CentralPanel::default()
-        .frame(Frame::new().fill(palette.window))
+    let response = egui::CentralPanel::default()
+        .frame(crate::spice::paint::pane(Frame::new().fill(palette.window)))
         .show(ui, |ui| {
             let rect = ui.max_rect();
             let page = app.page().clone();
@@ -325,7 +361,10 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
                 if app.album_pages.get(id).is_some_and(|page| page.prerelease.is_some()));
             // Countdown pages own their hero gradient. The generic artwork wash
             // otherwise leaves an unrelated color band behind the search bar.
-            if !countdown && let Some((top, bottom)) = header_wash(&palette, overview, tint) {
+            if !countdown
+                && !crate::spice::look().stars
+                && let Some((top, bottom)) = header_wash(&palette, overview, tint)
+            {
                 widgets::paint_vertical_gradient(ui, header_rect(rect, scrolled), top, bottom);
             }
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -389,6 +428,12 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
                 .data_mut(|data| data.insert_temp(scrolled_id, scroll.state.offset.y));
             header_shadow(ui, scroll.inner_rect, scroll.state.offset.y, palette.dark);
         });
+    crate::spice::paint::pane_edges(
+        ui,
+        response.response.rect,
+        "Main",
+        crate::spice::paint::Edge::None,
+    );
 }
 
 /// Where the "Why?" link of the slow-app banner leads.

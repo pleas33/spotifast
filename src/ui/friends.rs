@@ -33,11 +33,11 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         .default_size(app.settings.queue_width)
         .size_range(fit.range.clone())
         .show_separator_line(false)
-        .frame(
+        .frame(crate::spice::paint::pane(
             Frame::new()
                 .fill(palette.panel)
                 .inner_margin(Margin::symmetric(12, 12)),
-        );
+        ));
     let response = panel.show(ui, |ui| {
         // The panel sits where the Queue would, under the same controls.
         let window_controls =
@@ -76,6 +76,12 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
             .auto_shrink([false, false])
             .show(ui, |ui| contents(app, ui));
     });
+    crate::spice::paint::pane_edges(
+        ui,
+        response.response.rect,
+        "Friends",
+        crate::spice::paint::Edge::Left,
+    );
     // The Listening activity panel shares the Queue panel's width, so switching
     // between the two never moves the page.
     let width = response.response.rect.width();

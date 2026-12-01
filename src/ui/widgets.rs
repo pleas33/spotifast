@@ -3030,7 +3030,13 @@ pub fn linked_shelf(
     add_contents: impl FnOnce(&mut Ui),
 ) -> bool {
     ui.add_space(8.0);
-    let clicked = theme::link(ui, title, theme::bold(17.0), palette.text).clicked();
+    let clicked = theme::link(
+        ui,
+        theme::heading(title).into_owned(),
+        theme::bold(17.0),
+        palette.text,
+    )
+    .clicked();
     shelf_cards(ui, id, add_contents);
     clicked
 }

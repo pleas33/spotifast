@@ -5852,7 +5852,11 @@ impl App {
                 Palette::light()
             }
         });
-        if self.applied_dark != Some(dark) || self.palette != palette {
+        let spice = self.settings.spice_theme().map(|(_, active)| active);
+        if self.applied_dark != Some(dark)
+            || self.palette != palette
+            || crate::spice::active() != spice
+        {
             // The first colours need no reveal, and the mini player's window
             // is drawn by its skin.
             if self.reveal_theme_changes
@@ -5866,6 +5870,8 @@ impl App {
                 }
             }
             self.palette = palette;
+            crate::spice::set_active(spice);
+            theme::use_face(ctx, crate::spice::look().face);
             theme::apply(ctx, &self.palette);
             crate::motion::apply(ctx, self.motion.reduced());
             self.applied_dark = Some(dark);
@@ -13967,6 +13973,7 @@ impl App {
             }
             Action::SetTheme(choice) => {
                 self.settings.theme = choice;
+                self.settings.spice = None;
                 self.settings.custom_theme = None;
                 self.settings.custom_theme_cache = None;
                 self.mark_settings_dirty();
@@ -13983,10 +13990,21 @@ impl App {
                 if let Some(theme) = self.custom_themes.find(&filename) {
                     self.settings.custom_theme_cache = Some(theme.clone());
                     self.settings.custom_theme = Some(filename);
+                    self.settings.spice = None;
                     self.mark_settings_dirty();
                     ctx.set_theme(self.theme_preference());
                     self.apply_theme(ctx);
                 }
+            }
+            Action::SetSpiceTheme(choice) => {
+                if choice.is_some() {
+                    self.settings.custom_theme = None;
+                    self.settings.custom_theme_cache = None;
+                }
+                self.settings.spice = choice;
+                self.mark_settings_dirty();
+                ctx.set_theme(self.theme_preference());
+                self.apply_theme(ctx);
             }
             Action::SetPairTheme(base, filename) => {
                 // A file that is no longer listed changes nothing.
@@ -17547,6 +17565,7 @@ mod tests {
     fn choosing_the_custom_title_bar_recreates_only_the_main_window() {
         let mut app = headless_app();
         let ctx = egui::Context::default();
+        app.settings.custom_titlebar = false;
         app.apply(Action::SetCustomTitlebar(true), &ctx);
         assert!(app.settings.custom_titlebar);
         assert!(app.switch_intent, "the main window is replaced");

@@ -56,6 +56,7 @@ pub mod skin;
 pub mod skin_previews;
 pub mod soloist;
 pub mod sonos;
+pub mod spice;
 mod storage;
 pub mod system_fonts;
 pub mod terminate;
