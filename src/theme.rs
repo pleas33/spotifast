@@ -637,6 +637,47 @@ pub fn icon_button(
     }
 }
 
+/// A control drawn as typed characters, for terminal-like themes: bare until
+/// hovered, or in a thin square box when `boxed`.
+pub fn text_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    size: Vec2,
+    color: Color32,
+    hover: Color32,
+    boxed: bool,
+    tooltip: &str,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
+    });
+    if ui.is_rect_visible(rect) {
+        let tint = if response.hovered() || response.has_focus() {
+            hover
+        } else {
+            color
+        };
+        if boxed {
+            ui.painter().rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0, tint),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            semibold(14.0),
+            tint,
+        );
+    }
+    focus_ring(ui, &response);
+    response.on_hover_text(tooltip)
+}
+
 /// Horizontal offset that optically centers play triangles.
 ///
 /// Lucide includes a 1/24-width shift; a measured 3% shift centers the icon at

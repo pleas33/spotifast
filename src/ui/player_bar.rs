@@ -779,6 +779,24 @@ fn transport_width() -> f32 {
     TRANSPORT_WIDTHS.iter().sum::<f32>() + TRANSPORT_GAP * 4.0
 }
 
+/// One of the controls beside play: its icon, or `text` where the theme types
+/// its controls.
+fn transport_button(
+    ui: &mut egui::Ui,
+    (icon, size): (Icon, f32),
+    text: &str,
+    color: egui::Color32,
+    hover: egui::Color32,
+    tooltip: &str,
+) -> egui::Response {
+    if crate::spice::look().text_controls {
+        let cell = vec2(size + theme::ICON_BUTTON_PAD, 28.0);
+        theme::text_button(ui, text, cell, color, hover, false, tooltip)
+    } else {
+        theme::icon_button(ui, icon, size, color, hover, tooltip)
+    }
+}
+
 fn transport(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -826,10 +844,10 @@ fn transport(
 
     let shuffle_color = if shuffle { palette.accent } else { dim };
     let mut cell = centered(ui, slot(widths[0]));
-    let shuffle_button = theme::icon_button(
+    let shuffle_button = transport_button(
         &mut cell,
-        Icon::Shuffle,
-        17.0,
+        (Icon::Shuffle, 17.0),
+        "shf",
         shuffle_color,
         if shuffle {
             palette.accent_hover
@@ -851,10 +869,10 @@ fn transport(
     }
 
     let mut cell = centered(ui, slot(widths[1]));
-    if theme::icon_button(
+    if transport_button(
         &mut cell,
-        Icon::SkipBackFilled,
-        18.0,
+        (Icon::SkipBackFilled, 18.0),
+        "<<",
         dim,
         palette.text,
         &gettext(app.locale, "Previous"),
@@ -886,30 +904,42 @@ fn transport(
             palette.text
         };
         let mut cell = centered(ui, disc);
-        if theme::circle_button(
-            &mut cell,
-            icon,
-            36.0,
-            palette.text,
-            hover,
-            palette.window,
-            &if playing {
-                gettext(app.locale, "Pause")
-            } else {
-                gettext(app.locale, "Play")
-            },
-        )
-        .clicked()
-        {
+        let tooltip = if playing {
+            gettext(app.locale, "Pause")
+        } else {
+            gettext(app.locale, "Play")
+        };
+        let button = if crate::spice::look().text_controls {
+            theme::text_button(
+                &mut cell,
+                if playing { "||" } else { ">" },
+                vec2(36.0, 28.0),
+                palette.text,
+                palette.accent_hover,
+                true,
+                &tooltip,
+            )
+        } else {
+            theme::circle_button(
+                &mut cell,
+                icon,
+                36.0,
+                palette.text,
+                hover,
+                palette.window,
+                &tooltip,
+            )
+        };
+        if button.clicked() {
             app.actions.push(Action::TogglePlay);
         }
     }
 
     let mut cell = centered(ui, slot(widths[3]));
-    if theme::icon_button(
+    if transport_button(
         &mut cell,
-        Icon::SkipForwardFilled,
-        18.0,
+        (Icon::SkipForwardFilled, 18.0),
+        ">>",
         dim,
         palette.text,
         &gettext(app.locale, "Next"),
@@ -933,10 +963,10 @@ fn transport(
         ),
     };
     let mut cell = centered(ui, slot(widths[4]));
-    if theme::icon_button(
+    if transport_button(
         &mut cell,
-        repeat_icon,
-        17.0,
+        (repeat_icon, 17.0),
+        if repeat == RepeatMode::Track { "rp1" } else { "rpt" },
         repeat_color,
         if repeat == RepeatMode::Off {
             palette.text

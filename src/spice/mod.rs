@@ -94,6 +94,8 @@ pub struct Look {
     pub uppercase_titles: bool,
     /// The playing song's name sits on a colored pill.
     pub title_pill: bool,
+    /// The play controls are typed characters rather than icons.
+    pub text_controls: bool,
 }
 
 impl Look {
@@ -109,6 +111,7 @@ impl Look {
         sidebar_gradient: false,
         uppercase_titles: false,
         title_pill: false,
+        text_controls: false,
     };
 }
 
@@ -200,6 +203,22 @@ border-active   = 2e6b3f
 border-inactive = 17351f
 header          = 7fb88a
 player-line     = ff4b4b
+
+[OldSteam]
+accent          = a89e62
+accent-active   = bcb27a
+main            = 3e4637
+sidebar         = 4c5844
+player          = 4c5844
+card            = 4c5844
+highlight-elevated = 5a6a50
+main-elevated   = 4c5844
+text            = eff6ee
+subtext         = a0aa95
+border-active   = 8c9a80
+border-inactive = 292c21
+header          = a89e62
+player-line     = 8f875a
 ";
 
 /// Every theme, in the order Settings lists them.
@@ -323,6 +342,7 @@ pub static THEMES: LazyLock<Vec<Theme>> = LazyLock::new(|| {
                 corners: Square,
                 panes: Panes::Titled,
                 uppercase_titles: true,
+                text_controls: true,
                 ..plain
             },
             ini!("text"),
