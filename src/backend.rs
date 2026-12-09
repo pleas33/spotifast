@@ -852,6 +852,12 @@ pub enum Command {
         lease: CredentialLease,
         attempt: u64,
     },
+    /// Internal: a library session connection attempt finished.
+    ReaderConnected {
+        attempt: u64,
+        lease: CredentialLease,
+        result: Result<(librespot_core::session::Session, Option<Credentials>), String>,
+    },
     /// Internal: an engine connection attempt finished.
     EngineConnected {
         session_generation: u64,
@@ -1064,6 +1070,7 @@ pub enum Event {
     },
     Auth(AuthStatus),
     Playback(LocalPlayback),
+    LibraryReads(LibraryReads),
     /// Receivers seen on the local network that Spotify has not listed.
     Receivers(Vec<crate::zeroconf::Receiver>),
     /// This computer's audio outputs, for the device picker.
@@ -1222,6 +1229,20 @@ pub enum LocalPlayback {
     Ready {
         device_id: String,
     },
+    Failed(String),
+}
+
+/// The read-only library session kept while Soloist plays, which reads
+/// what only Spotify's own clients can: Made for you, Your top mixes, the
+/// library's order and Spotify's own playlists.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LibraryReads {
+    /// Soloist is off, or local playback reads the library itself.
+    Off,
+    /// Soloist plays, but the account has not allowed this computer yet.
+    NeedsSignIn,
+    Connecting,
+    Ready,
     Failed(String),
 }
 
@@ -1952,6 +1973,13 @@ struct Worker {
     commands: mpsc::UnboundedSender<Command>,
     waker: Waker,
     engine: Option<Arc<Engine>>,
+    /// While Soloist plays, a session with no player and no Connect device
+    /// that reads the library in the engine's place.
+    reader: Option<librespot_core::session::Session>,
+    reader_busy: bool,
+    reader_attempt: u64,
+    /// Soloist is chosen for playback, so a grant opens a reader, not an engine.
+    soloist_wanted: bool,
     /// What the engine is heard at, so the engine that replaces it starts
     /// there. `engine_config` alone knows only the level the app launched
     /// with.
@@ -2086,6 +2114,10 @@ impl Worker {
             commands,
             waker,
             engine: None,
+            reader: None,
+            reader_busy: false,
+            reader_attempt: 0,
+            soloist_wanted: false,
             heard: None,
             rootlist_pending: false,
             album_type_lookup: AlbumTypeLookup::default(),
@@ -2283,6 +2315,7 @@ impl Worker {
             }
             match command {
                 Command::Soloist { enabled, key } => {
+                    self.set_soloist_wanted(enabled);
                     if enabled
                         && key.is_none()
                         && self.soloist.as_ref().is_some_and(|soloist| {
@@ -2559,6 +2592,15 @@ impl Worker {
                 }
                 Command::Api(ApiRequest::Search { query, serial }) => self.search(query, serial),
                 Command::Api(request) => {
+                    // A reader whose connection dropped reconnects on the
+                    // next request rather than holding a connection open.
+                    if self
+                        .reader
+                        .as_ref()
+                        .is_some_and(|reader| reader.is_invalid())
+                    {
+                        self.resume_reader();
+                    }
                     if let ApiRequest::PlaybackState { seq } = &request {
                         self.connect.poll_sent(*seq, self.cluster_playing());
                     }
@@ -2714,6 +2756,11 @@ impl Worker {
                         self.finish_playback_authorization(attempt);
                     }
                 }
+                Command::ReaderConnected {
+                    attempt,
+                    lease,
+                    result,
+                } => self.on_reader_connected(attempt, lease, result),
                 Command::EngineConnected {
                     session_generation,
                     engine,
@@ -2737,6 +2784,7 @@ impl Worker {
                     } else if self.waiting_for_network && !self.engine_busy {
                         self.waiting_for_network = false;
                         self.resume_engine();
+                        self.resume_reader();
                     }
                 }
                 Command::SignInEnded { source, attempt } => {
@@ -3139,6 +3187,7 @@ impl Worker {
                 self.playback_grant = Some(grant);
                 self.resume_engine();
             }
+            None if slot == CredentialSlot::Playback => self.resume_reader(),
             Some(StoredGrant::Web(token)) => {
                 let source = if slot == CredentialSlot::Shared {
                     ApiSource::Shared
@@ -3579,6 +3628,7 @@ impl Worker {
 
     /// Cancels in-flight account work and drops cached Home data on sign-out.
     fn sign_out(&mut self) {
+        self.drop_reader();
         self.spotify_restore_started = true;
         self.cancel_search();
         self.signed_in = false;
@@ -3996,7 +4046,7 @@ impl Worker {
             self.pending_playback_grant = None;
             self.authorize_if_rejected = true;
             self.resume_engine();
-            if self.engine_busy || self.waiting_for_network {
+            if self.engine_busy || self.reader_busy || self.waiting_for_network {
                 return;
             }
             self.authorize_if_rejected = false;
@@ -4082,11 +4132,196 @@ impl Worker {
         });
     }
 
+    /// The session library reads go over: local playback's when it runs,
+    /// else the reader kept while Soloist plays.
+    fn reads(&self) -> Option<librespot_core::session::Session> {
+        self.engine
+            .as_ref()
+            .map(|engine| engine.session().clone())
+            .or_else(|| self.reader.clone().filter(|reader| !reader.is_invalid()))
+    }
+
+    /// Soloist was turned on or off. On, a saved grant opens a reader; off,
+    /// the reader gives way to local playback as before.
+    fn set_soloist_wanted(&mut self, wanted: bool) {
+        if self.soloist_wanted == wanted {
+            return;
+        }
+        self.soloist_wanted = wanted;
+        if wanted {
+            self.resume_reader();
+        } else {
+            self.drop_reader();
+            self.emit(Event::LibraryReads(LibraryReads::Off));
+            self.resume_engine();
+        }
+    }
+
+    /// Opens the reader from the saved grant when Soloist plays and nothing
+    /// reads the library yet, or says the computer still needs allowing.
+    fn resume_reader(&mut self) {
+        if !self.soloist_wanted || !self.signed_in || self.engine.is_some() || self.engine_busy {
+            return;
+        }
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| !reader.is_invalid())
+            || self.reader_busy
+        {
+            return;
+        }
+        if self.premium == Some(false) {
+            self.emit(Event::LibraryReads(LibraryReads::Failed(
+                PREMIUM_NEEDED.into(),
+            )));
+            return;
+        }
+        let saved = self
+            .pending_playback_grant
+            .clone()
+            .or_else(|| self.playback_grant.clone())
+            .filter(|grant| playback_account_matches(grant, self.api.account()));
+        match saved {
+            Some(grant) => self.connect_reader(grant),
+            None if !self.restore_pending[CredentialSlot::Playback.index()] => {
+                self.emit(Event::LibraryReads(LibraryReads::NeedsSignIn));
+            }
+            None => {}
+        }
+    }
+
+    fn drop_reader(&mut self) {
+        self.reader_attempt = self.reader_attempt.wrapping_add(1);
+        self.reader_busy = false;
+        if let Some(reader) = self.reader.take() {
+            reader.shutdown();
+        }
+    }
+
+    /// Connects a reader off the command loop, as `connect_engine` does an
+    /// engine. It never plays, so it opens no audio output and no cache.
+    fn connect_reader(&mut self, credentials: Credentials) {
+        if self.reader_busy {
+            return;
+        }
+        if self.premium == Some(false) {
+            self.emit(Event::LibraryReads(LibraryReads::Failed(
+                PREMIUM_NEEDED.into(),
+            )));
+            return;
+        }
+        if !self.network_reachable {
+            self.waiting_for_network = true;
+            return;
+        }
+        if let Some(stale) = self.reader.take() {
+            stale.shutdown();
+        }
+        self.cancel_signin = None;
+        self.pending_playback_grant = Some(credentials.clone());
+        self.reader_busy = true;
+        self.reader_attempt = self.reader_attempt.wrapping_add(1);
+        let attempt = self.reader_attempt;
+        let lease = self.credentials.lease(CredentialSlot::Playback);
+        let config = self.engine_config.clone();
+        let proxy = config.proxy.librespot_url();
+        let commands = self.commands.clone();
+        self.emit(Event::LibraryReads(LibraryReads::Connecting));
+        tokio::spawn(async move {
+            let result = match connect_engine_with_deadline(crate::player::connect_reader(
+                &config,
+                proxy,
+                credentials,
+            ))
+            .await
+            {
+                Ok(Ok(connected)) => Ok(connected),
+                Ok(Err(error)) => Err(format!("{error:#}")),
+                Err(_) => Err("Connecting to Spotify timed out".into()),
+            };
+            let _ = commands.send(Command::ReaderConnected {
+                attempt,
+                lease,
+                result,
+            });
+        });
+    }
+
+    fn on_reader_connected(
+        &mut self,
+        attempt: u64,
+        lease: CredentialLease,
+        result: Result<(librespot_core::session::Session, Option<Credentials>), String>,
+    ) {
+        let current = attempt == self.reader_attempt
+            && lease.current()
+            && self.signed_in
+            && self.soloist_wanted
+            && self.engine.is_none();
+        if attempt == self.reader_attempt {
+            self.reader_busy = false;
+        }
+        if !current {
+            if let Ok((session, _)) = result {
+                session.shutdown();
+            }
+            return;
+        }
+        self.pending_playback_grant = None;
+        match result {
+            Ok((session, grant)) => {
+                if !same_account(&session.username(), self.api.account().as_ref()) {
+                    session.shutdown();
+                    self.emit(Event::LibraryReads(LibraryReads::Failed(
+                        "Spotify was allowed for another account. Allow it again with the signed-in account.".into(),
+                    )));
+                    return;
+                }
+                if let Some(grant) = grant {
+                    self.playback_grant = Some(grant.clone());
+                    let notice = self.storage_notice(lease.clone());
+                    let pending = lease.save(StoredGrant::Playback(grant));
+                    tokio::spawn(async move {
+                        if let Err(error) = pending.await {
+                            notice(error);
+                        }
+                    });
+                }
+                log::info!("library session ready alongside Soloist");
+                self.reader = Some(session);
+                self.emit(Event::LibraryReads(LibraryReads::Ready));
+                self.rootlist_pending = true;
+                self.start_rootlist();
+                self.start_audiobook_lookup();
+                self.start_playlist_header_lookup();
+                self.start_radio();
+                self.start_prerelease();
+            }
+            Err(message) => {
+                log::warn!("library session unavailable: {message}");
+                if is_rejected_grant(Some(&message)) {
+                    self.playback_grant = None;
+                    self.delete_stored_grant(CredentialSlot::Playback);
+                    self.emit(Event::LibraryReads(LibraryReads::NeedsSignIn));
+                } else {
+                    self.emit(Event::LibraryReads(LibraryReads::Failed(message)));
+                }
+            }
+        }
+    }
+
     /// Spawn an engine connection so a slow or hung librespot handshake can
     /// never block the command loop (this was the cause of the app freezing
     /// on "Connecting to Spotify"). Reusable credentials stay in memory until
     /// this worker receives the connected engine and persists them securely.
     fn connect_engine(&mut self, credentials: Credentials) {
+        // Soloist plays: the grant opens only a reading session, so no
+        // second player or Connect device competes with it.
+        if self.soloist_wanted && self.engine.is_none() {
+            self.connect_reader(credentials);
+            return;
+        }
         if let Err(error) = self.http.client() {
             self.pending_playback_grant = None;
             self.emit(Event::Playback(LocalPlayback::Failed(error)));
@@ -4557,9 +4792,8 @@ impl Worker {
     }
 
     fn start_rootlist(&mut self) {
-        let fetch = self.engine.clone().map(|engine| async move {
-            engine
-                .rootlist()
+        let fetch = self.reads().map(|session| async move {
+            crate::player::read_rootlist(&session)
                 .await
                 .map_err(|error| format!("{error:#}"))
         });
@@ -4612,7 +4846,7 @@ impl Worker {
     /// Asks the streaming session about the waiting shows. Without a
     /// session they wait; a failed answer leaves them shown.
     fn start_audiobook_lookup(&mut self) {
-        let Some(engine) = self.engine.clone() else {
+        let Some(session) = self.reads() else {
             return;
         };
         if self.audiobook_lookup.is_empty() {
@@ -4626,7 +4860,7 @@ impl Worker {
         tokio::spawn(async move {
             let mut audiobooks = Vec::new();
             for chunk in uris.chunks(AUDIOBOOK_BATCH) {
-                match session_reads::audiobook_shows(engine.session(), chunk).await {
+                match session_reads::audiobook_shows(&session, chunk).await {
                     Ok(found) => audiobooks.extend(found),
                     Err(error) => log::debug!("audiobook lookup failed: {error:#}"),
                 }
@@ -4647,7 +4881,7 @@ impl Worker {
         if !self.signed_in {
             return;
         }
-        let Some(engine) = self.engine.clone() else {
+        let Some(session) = self.reads() else {
             return;
         };
         let Some(request) = self.playlist_header_lookup.next(*self.session.borrow()) else {
@@ -4655,7 +4889,7 @@ impl Worker {
         };
         let commands = self.commands.clone();
         tokio::spawn(async move {
-            let read = session_reads::playlist(engine.session(), &request.id);
+            let read = session_reads::playlist(&session, &request.id);
             let header = match tokio::time::timeout(SESSION_READ_TIMEOUT, read).await {
                 Ok(Ok(header)) => Some(header),
                 Ok(Err(error)) => {
@@ -4701,19 +4935,19 @@ impl Worker {
     /// Resolves the waiting radios once the streaming session is ready; the
     /// Web API has no stations.
     fn start_radio(&mut self) {
-        let Some(engine) = self.engine.clone() else {
+        let Some(session) = self.reads() else {
             return;
         };
         let session_generation = *self.session.borrow();
         for (seed, generation) in std::mem::take(&mut self.radio_waiting) {
-            let engine = Arc::clone(&engine);
+            let session = session.clone();
             let commands = self.commands.clone();
             tokio::spawn(async move {
                 let result = match crate::util::station_uri(&seed) {
                     Some(station) => {
                         match tokio::time::timeout(
                             RADIO_TIMEOUT,
-                            session_reads::station(engine.session(), &station),
+                            session_reads::station(&session, &station),
                         )
                         .await
                         {
@@ -4747,7 +4981,7 @@ impl Worker {
         };
         // The Web API would remove every copy, so without the session the
         // change is refused rather than made bigger than asked.
-        let Some(engine) = self.engine.clone().filter(|_| self.signed_in) else {
+        let Some(session) = self.reads().filter(|_| self.signed_in) else {
             self.emit(answer(
                 playlist_id,
                 Err(
@@ -4766,7 +5000,7 @@ impl Worker {
                 _ = cancelled.changed() => return,
                 result = tokio::time::timeout(
                     RADIO_TIMEOUT,
-                    session_reads::remove_playlist_rows(engine.session(), &playlist_id, &rows),
+                    session_reads::remove_playlist_rows(&session, &playlist_id, &rows),
                 ) => match result {
                     Ok(result) => result.map_err(|error| format!("{error:#}")),
                     Err(_) => Err("Spotify took too long to answer. Check the playlist and try again.".into()),
@@ -4779,7 +5013,7 @@ impl Worker {
 
     fn set_prerelease_saved(&self, uri: String, saved: bool, generation: u64) {
         let session_generation = *self.session.borrow();
-        let Some(engine) = self.engine.clone().filter(|_| self.signed_in) else {
+        let Some(session) = self.reads().filter(|_| self.signed_in) else {
             self.emit(Event::PrereleaseSaved {
                 uri,
                 saved,
@@ -4797,7 +5031,7 @@ impl Worker {
                 Ok(http) => tokio::select! {
                 biased;
                 _ = cancelled.changed() => return,
-                result = tokio::time::timeout(RADIO_TIMEOUT, session_reads::set_prerelease_saved(engine.session(), &http, &uri, saved)) => match result {
+                result = tokio::time::timeout(RADIO_TIMEOUT, session_reads::set_prerelease_saved(&session, &http, &uri, saved)) => match result {
                     Ok(result) => result.map_err(|error| format!("{error:#}")),
                     Err(_) => Err("Spotify took too long to confirm pre-save. Open the link again to check.".into()),
                 }
@@ -4827,7 +5061,7 @@ impl Worker {
         if self.prerelease_waiting.is_none() {
             return;
         }
-        let Some(engine) = self.engine.clone() else {
+        let Some(session) = self.reads() else {
             if self.restore_pending[CredentialSlot::Playback.index()] || self.engine_busy {
                 return;
             }
@@ -4864,7 +5098,7 @@ impl Worker {
             let result = tokio::select! {
                 biased;
                 _ = cancelled.changed() => return,
-                result = tokio::time::timeout(RADIO_TIMEOUT, session_reads::prerelease(engine.session(), &web, &uri)) => match result {
+                result = tokio::time::timeout(RADIO_TIMEOUT, session_reads::prerelease(&session, &web, &uri)) => match result {
                     Ok(result) => result.map_err(|error| format!("{error:#}")),
                     Err(_) => Err("Spotify took too long to load this upcoming album. Try the link again.".into()),
                 }
@@ -5001,14 +5235,14 @@ impl Worker {
     /// Ask Spotify who is behind each user id. Only the streaming session
     /// can ask; without one the interface shows the bare ids.
     fn fetch_user_names(&self, ids: Vec<String>) {
-        let Some(engine) = self.engine.clone() else {
+        let Some(session) = self.reads() else {
             return;
         };
         let events = self.events.clone();
         let waker = self.waker.clone();
         tokio::spawn(async move {
             for id in ids {
-                let event = match session_reads::user_profile(engine.session(), &id).await {
+                let event = match session_reads::user_profile(&session, &id).await {
                     Some(profile) => Event::UserName {
                         id,
                         name: profile.name,
@@ -5037,7 +5271,7 @@ impl Worker {
             });
             waker.wake();
         };
-        let Some(engine) = self.engine.clone() else {
+        let Some(session) = self.reads() else {
             return send(uri, Err("Play counts need playback enabled.".into()));
         };
         let Some(web) = self.api.prerelease_http_client() else {
@@ -5047,7 +5281,7 @@ impl Worker {
         tokio::spawn(async move {
             let read = tokio::time::timeout(
                 Duration::from_secs(15),
-                session_reads::page_metadata(engine.session(), &web, &uri),
+                session_reads::page_metadata(&session, &web, &uri),
             );
             let result = tokio::select! {
                 biased;
@@ -5075,7 +5309,7 @@ impl Worker {
             let _ = events.send(Event::FriendActivity { generation, result });
             waker.wake();
         };
-        let Some(engine) = self.engine.clone() else {
+        let Some(session) = self.reads() else {
             send(Err("Listening activity needs playback enabled.".into()));
             return;
         };
@@ -5084,7 +5318,7 @@ impl Worker {
         tokio::spawn(async move {
             let read = tokio::time::timeout(
                 Duration::from_secs(15),
-                session_reads::friend_activity(engine.session(), &names),
+                session_reads::friend_activity(&session, &names),
             );
             let result = tokio::select! {
                 biased;
@@ -5161,6 +5395,7 @@ impl Worker {
         let shared_lease = self.credentials.lease(CredentialSlot::Shared);
         let personal_lease = self.credentials.lease(CredentialSlot::Personal);
         let background_session = Arc::clone(&self.background_session);
+        let reads = self.reads();
         let engine = self.engine.clone();
         let commands = self.commands.clone();
         let mut session = self.session.subscribe();
@@ -5173,12 +5408,12 @@ impl Worker {
                         // Soloist describes only the first songs of its
                         // queue; the session looks up the rest, if it is
                         // signed in to the same account.
-                        let session = engine.as_deref().filter(|engine| {
-                            same_account(&engine.session().username(), api.account().as_ref())
+                        let reader = reads.as_ref().filter(|reads| {
+                            same_account(&reads.username(), api.account().as_ref())
                         });
-                        let response = match (response, session) {
-                            (ApiResponse::Queue { seq, result: Ok(mut queue) }, Some(engine)) => {
-                                let fill = session_reads::fill_details(engine.session(), &mut queue);
+                        let response = match (response, reader) {
+                            (ApiResponse::Queue { seq, result: Ok(mut queue) }, Some(reader)) => {
+                                let fill = session_reads::fill_details(reader, &mut queue);
                                 if tokio::time::timeout(SESSION_READ_TIMEOUT, fill).await.is_err() {
                                     log::debug!("queue details timed out");
                                 }
@@ -5188,7 +5423,7 @@ impl Worker {
                         };
                         return (response, Vec::new());
                     }
-                    handle(&api, &made_for_you, &new_releases, &connect, engine.as_deref(), &background_session, request).await
+                    handle(&api, &made_for_you, &new_releases, &connect, engine.as_deref(), reads.as_ref(), &background_session, request).await
                 } => result,
             };
             // Apply completion on the command loop. A late response cannot
@@ -5405,12 +5640,12 @@ const UNSUPPORTED_DJ_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
 async fn read_new_releases(
     api: &ApiGateway,
     new_releases: &crate::new_releases::NewReleases,
-    engine: Option<&Engine>,
+    session: Option<&librespot_core::session::Session>,
     background_session: &tokio::sync::Semaphore,
 ) -> ApiResult<Vec<Album>> {
-    if let Some(engine) = engine {
+    if let Some(session) = session {
         let _permit = background_session.acquire().await.ok();
-        match new_releases.feed(engine.session()).await {
+        match new_releases.feed(session).await {
             Ok(albums) => {
                 log::debug!("Spotify route operation=NewReleases source=session");
                 return Ok(albums);
@@ -5491,13 +5726,13 @@ async fn followed_artist_releases(api: &ApiGateway) -> ApiResult<Vec<Album>> {
 /// session when it can answer, otherwise album by album from the Web API.
 async fn read_new_release_tracks(
     api: &ApiGateway,
-    engine: Option<&Engine>,
+    session: Option<&librespot_core::session::Session>,
     background_session: &tokio::sync::Semaphore,
     albums: &[Album],
 ) -> ApiResult<Vec<Track>> {
-    if let Some(engine) = engine {
+    if let Some(session) = session {
         let _permit = background_session.acquire().await.ok();
-        match session_reads::album_tracks(engine.session(), albums).await {
+        match session_reads::album_tracks(session, albums).await {
             Ok(tracks) => return Ok(tracks),
             Err(session_reads::Failure::Definitive(error)) => return Err(error),
             Err(session_reads::Failure::Retry(error)) => {
@@ -5550,17 +5785,13 @@ async fn read_new_release_tracks(
 }
 
 /// The playback session of the signed-in account, for what only it can do.
-fn playback_session<'a>(
-    api: &ApiGateway,
-    engine: Option<&'a Engine>,
-) -> ApiResult<&'a librespot_core::session::Session> {
-    engine
-        .filter(|engine| same_account(&engine.session().username(), api.account().as_ref()))
-        .map(Engine::session)
-        .ok_or_else(|| ApiError::Status {
-            status: 503,
-            message: "Hiding songs needs playback on this computer.".into(),
-        })
+fn playback_session(
+    session: Option<&librespot_core::session::Session>,
+) -> ApiResult<&librespot_core::session::Session> {
+    session.ok_or_else(|| ApiError::Status {
+        status: 503,
+        message: "Hiding songs needs playback on this computer.".into(),
+    })
 }
 
 async fn shared_made_for_you(api: &ApiGateway) -> ApiResult<Vec<Playlist>> {
@@ -5632,20 +5863,20 @@ async fn handle(
     new_releases: &crate::new_releases::NewReleases,
     connect: &crate::sonos::Controller,
     engine: Option<&Engine>,
+    reads: Option<&librespot_core::session::Session>,
     background_session: &tokio::sync::Semaphore,
     request: ApiRequest,
 ) -> (ApiResponse, Vec<ApiSource>) {
+    // Library reads go over whichever session this account has: local
+    // playback's, or the reader kept while Soloist plays.
+    let reads = reads.filter(|session| same_account(&session.username(), api.account().as_ref()));
     if let ApiRequest::MadeForYou { generation, force } = request {
-        let shelves = match engine
-            .filter(|engine| same_account(&engine.session().username(), api.account().as_ref()))
-        {
-            Some(engine) => {
+        let shelves = match reads {
+            Some(session) => {
                 let _background_permit = background_session.acquire().await.ok();
-                let playback_account = engine.session().username();
+                let playback_account = session.username();
                 made_for_you
-                    .load(engine.session(), force, || {
-                        api.home_context_token(&playback_account)
-                    })
+                    .load(session, force, || api.home_context_token(&playback_account))
                     .await
             }
             None => Err(ApiError::Status {
@@ -5677,37 +5908,33 @@ async fn handle(
             expired,
         );
     }
-    let session_engine =
-        engine.filter(|engine| same_account(&engine.session().username(), api.account().as_ref()));
     if let ApiRequest::NewReleases { generation } = request {
         let mut expired = Vec::new();
-        let result =
-            match read_new_releases(api, new_releases, session_engine, background_session).await {
-                Err(ApiError::SignInExpired { api_source }) => {
-                    expired.push(api_source);
-                    Err(ApiError::SignInExpired { api_source })
-                }
-                result => result,
-            };
+        let result = match read_new_releases(api, new_releases, reads, background_session).await {
+            Err(ApiError::SignInExpired { api_source }) => {
+                expired.push(api_source);
+                Err(ApiError::SignInExpired { api_source })
+            }
+            result => result,
+        };
         return (ApiResponse::NewReleases { generation, result }, expired);
     }
     if let ApiRequest::NewReleaseTracks { albums, generation } = request {
         let mut expired = Vec::new();
-        let result =
-            match read_new_release_tracks(api, session_engine, background_session, &albums).await {
-                Err(ApiError::SignInExpired { api_source }) => {
-                    expired.push(api_source);
-                    Err(ApiError::SignInExpired { api_source })
-                }
-                result => result,
-            };
+        let result = match read_new_release_tracks(api, reads, background_session, &albums).await {
+            Err(ApiError::SignInExpired { api_source }) => {
+                expired.push(api_source);
+                Err(ApiError::SignInExpired { api_source })
+            }
+            result => result,
+        };
         return (
             ApiResponse::NewReleaseTracks { generation, result },
             expired,
         );
     }
     if let ApiRequest::HiddenSongs { generation } = request {
-        let result = match playback_session(api, engine) {
+        let result = match playback_session(reads) {
             Ok(session) => {
                 let _permit = background_session.acquire().await.ok();
                 session_reads::hidden_songs(session)
@@ -5724,7 +5951,7 @@ async fn handle(
         hidden,
     } = request
     {
-        let result = match playback_session(api, engine) {
+        let result = match playback_session(reads) {
             Ok(session) => session_reads::set_hidden(
                 session,
                 &playlist_uri,
@@ -5751,8 +5978,7 @@ async fn handle(
     // its HTTP client, so the engine's presence is the only liveness test;
     // a read the session truly cannot make falls back to the Web API below.
     if (api.session_serves(operation) || library_over_session(api, operation).await)
-        && let Some(engine) = engine
-            .filter(|engine| same_account(&engine.session().username(), api.account().as_ref()))
+        && let Some(session) = reads
     {
         let response = {
             let _background_permit = if request.background() {
@@ -5761,7 +5987,7 @@ async fn handle(
                 None
             };
             let web = api.prerelease_http_client();
-            over_session(engine, web.as_deref(), &request).await
+            over_session(session, web.as_deref(), &request).await
         };
         if let Some(response) = response {
             log::debug!("Spotify route operation={operation:?} source=session");
@@ -6420,11 +6646,10 @@ async fn library_over_session(api: &ApiGateway, operation: Operation) -> bool {
 /// Answers a supported read over the streaming session. `None` when the
 /// session could not, leaving the request to the Web API.
 async fn over_session(
-    engine: &Engine,
+    session: &librespot_core::session::Session,
     web: Option<&ApiClient>,
     request: &ApiRequest,
 ) -> Option<ApiResponse> {
-    let session = engine.session();
     let read = async {
         Some(match session_read(request)? {
             SessionRead::Header { id } => SessionAnswer::Header(Box::new(settle(
@@ -9836,6 +10061,7 @@ mod session_tests {
                 &crate::made_for_you::MadeForYou::new(crate::http::Http::default()),
                 &crate::new_releases::NewReleases::new(crate::http::Http::default()),
                 &crate::sonos::Controller::default(),
+                None,
                 None,
                 &background_session,
                 ApiRequest::TopArtists { generation: 7 },

@@ -3212,15 +3212,40 @@ pub fn sanitize_error_message<'a>(message: &'a str, locale: Locale) -> std::borr
 pub fn error_row(ui: &mut Ui, app: &mut App, message: &str, retry: Option<Page>) {
     let palette = app.palette;
     let sanitized = sanitize_error_message(message, app.locale);
-    ui.horizontal(|ui| {
+    // Spotify's own playlists open over a Spotify session. With Soloist
+    // playing, one sign-in gives Spotifast a read-only one.
+    let offer_connect = message
+        == gettext(
+            app.locale,
+            "Spotify doesn't make this playlist's songs available to third-party apps.",
+        )
+        && app.settings.soloist_enabled
+        && !app.session_reads();
+    let shown = if offer_connect {
+        gettext(
+            app.locale,
+            "This is one of Spotify's own playlists. Connect Spotify once to open it; Soloist keeps playing.",
+        )
+    } else {
+        sanitized
+    };
+    // Wrapped, with the buttons on their own line: a long message on a
+    // narrow page must not push the page wider than its pane.
+    ui.horizontal_wrapped(|ui| {
         ui.add_space(8.0);
         theme::icon(ui, Icon::CircleAlert, 16.0, palette.danger);
-        theme::text(
-            ui,
-            sanitized.as_ref(),
-            theme::regular(13.0),
-            palette.secondary,
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(shown.as_ref())
+                    .font(theme::regular(13.0))
+                    .color(palette.secondary),
+            )
+            .wrap(),
         );
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
         if let Some(page) = retry
             && theme::soft_button(
                 ui,
@@ -3232,6 +3257,18 @@ pub fn error_row(ui: &mut Ui, app: &mut App, message: &str, retry: Option<Page>)
             .clicked()
         {
             app.actions.push(Action::Reload(page));
+        }
+        if offer_connect
+            && theme::soft_button(
+                ui,
+                &palette,
+                None,
+                &gettext(app.locale, "Connect Spotify"),
+                false,
+            )
+            .clicked()
+        {
+            app.actions.push(Action::EnablePlayback);
         }
     });
 }

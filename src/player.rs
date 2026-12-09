@@ -935,16 +935,7 @@ impl Engine {
     /// Account playlist tree in Spotify order, including folder markers,
     /// and which of its playlists the account may add songs to.
     pub async fn rootlist(&self) -> Result<Rootlist> {
-        let mut uris = Vec::new();
-        let mut editable = std::collections::BTreeSet::new();
-        for contents in crate::session_reads::rootlist(&self.session).await? {
-            editable.extend(editable_uris(&contents));
-            uris.extend(contents.items.into_iter().filter_map(|item| item.uri));
-        }
-        Ok(Rootlist {
-            entries: parse_rootlist(&uris),
-            editable,
-        })
+        read_rootlist(&self.session).await
     }
 
     /// The streaming session, for reads that need no Web API quota.
@@ -1785,6 +1776,49 @@ pub enum RootlistEntry {
         name: String,
     },
     FolderEnd,
+}
+
+/// Account playlist tree in Spotify order, including folder markers,
+/// and which of its playlists the account may add songs to.
+pub async fn read_rootlist(session: &Session) -> Result<Rootlist> {
+    let mut uris = Vec::new();
+    let mut editable = std::collections::BTreeSet::new();
+    for contents in crate::session_reads::rootlist(session).await? {
+        editable.extend(editable_uris(&contents));
+        uris.extend(contents.items.into_iter().filter_map(|item| item.uri));
+    }
+    Ok(Rootlist {
+        entries: parse_rootlist(&uris),
+        editable,
+    })
+}
+
+/// A streaming session for reading the library while Soloist plays: no
+/// player, no audio output and no Spotify Connect device, only the
+/// connection Spotify's own clients read Home, playlists and the library
+/// over. Returns the session and the reusable grant it was given.
+pub async fn connect_reader(
+    config: &EngineConfig,
+    proxy: Option<reqwest::Url>,
+    credentials: Credentials,
+) -> Result<(Session, Option<Credentials>)> {
+    let cache = librespot_core::cache::Cache::new::<&std::path::Path>(None, None, None, None)
+        .map(librespot_core::cache::Cache::with_memory_credentials)
+        .context("unable to open the session cache")?;
+    let session = Session::new(
+        SessionConfig {
+            device_id: config.device_id(),
+            proxy,
+            ..SessionConfig::default()
+        },
+        Some(cache),
+    );
+    session
+        .connect(credentials, true)
+        .await
+        .context("unable to connect to Spotify")?;
+    let grant = session.cache().and_then(|cache| cache.credentials());
+    Ok((session, grant))
 }
 
 /// The rootlist's rows from its URIs: playlists pass through, and the

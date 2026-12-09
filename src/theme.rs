@@ -659,12 +659,8 @@ pub fn text_button(
             color
         };
         if boxed {
-            ui.painter().rect_stroke(
-                rect,
-                0.0,
-                Stroke::new(1.0, tint),
-                egui::StrokeKind::Inside,
-            );
+            ui.painter()
+                .rect_stroke(rect, 0.0, Stroke::new(1.0, tint), egui::StrokeKind::Inside);
         }
         ui.painter().text(
             rect.center(),

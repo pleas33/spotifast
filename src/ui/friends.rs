@@ -97,7 +97,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
     if app.settings.soloist_enabled
-        && !app.local_ready
+        && !app.session_reads()
         && app.friends.get().is_none_or(Vec::is_empty)
     {
         let galley = crate::bidi::layout(

@@ -966,7 +966,11 @@ fn transport(
     if transport_button(
         &mut cell,
         (repeat_icon, 17.0),
-        if repeat == RepeatMode::Track { "rp1" } else { "rpt" },
+        if repeat == RepeatMode::Track {
+            "rp1"
+        } else {
+            "rpt"
+        },
         repeat_color,
         if repeat == RepeatMode::Off {
             palette.text

@@ -332,6 +332,58 @@ fn made_for_you(app: &mut App, ui: &mut egui::Ui) {
         Loadable::Loading | Loadable::NotLoaded => (Vec::new(), true, None),
         Loadable::Failed(error) => (Vec::new(), false, Some(error.clone())),
     };
+    // With Soloist playing, Made for you needs one sign-in for a read-only
+    // Spotify session: offer it where the shelf would be, not in Settings.
+    let offer_connect = playlists.is_empty()
+        && !loading
+        && app.settings.soloist_enabled
+        && matches!(
+            app.library_reads,
+            crate::backend::LibraryReads::NeedsSignIn | crate::backend::LibraryReads::Failed(_)
+        );
+    if offer_connect {
+        widgets::shelf(
+            ui,
+            &palette,
+            "made-for-you",
+            &gettext(app.locale, "Made for you"),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                gettext(
+                                    app.locale,
+                                    "Connect Spotify once to see your mixes, daylist and Spotify's playlists. Soloist keeps playing.",
+                                )
+                                .as_ref(),
+                            )
+                            .font(theme::regular(13.0))
+                            .color(palette.secondary),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    if theme::soft_button(
+                        ui,
+                        &palette,
+                        None,
+                        &gettext(app.locale, "Connect Spotify"),
+                        false,
+                    )
+                    .clicked()
+                    {
+                        app.actions.push(Action::EnablePlayback);
+                    }
+                });
+            },
+        );
+        return;
+    }
     if playlists.is_empty() && !loading && failure.is_none() {
         return;
     }

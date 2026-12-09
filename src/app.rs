@@ -540,6 +540,8 @@ pub struct App {
     local_transfer_sequence: Option<u64>,
     /// Local playback is authorized and the engine is connected.
     pub local_ready: bool,
+    /// The library session kept while Soloist plays.
+    pub library_reads: crate::backend::LibraryReads,
     pub local_playback: LocalPlayback,
     pub soloist_status: crate::soloist::Status,
     pub soloist_audio: bool,
@@ -1346,6 +1348,7 @@ impl App {
             local_device_id: None,
             local_transfer_sequence: None,
             local_ready: false,
+            library_reads: crate::backend::LibraryReads::Off,
             local_playback: LocalPlayback::Unavailable,
             soloist_status: crate::soloist::Status::Off,
             soloist_audio: false,
@@ -1899,9 +1902,37 @@ impl App {
     /// Fills library playlists the Web API listed blank from the headers
     /// the streaming session read, and asks it once about the rest.
     fn fill_blank_playlists(&mut self) {
+        let session_reads = self.session_reads();
         let Some(playlists) = self.library.playlists.get_mut() else {
             return;
         };
+        // Spotify's own playlists, daylist and the mixes, are in the library
+        // order but missing from the Web API's list. Add them blank, so the
+        // session reads their names and covers like any other blank row.
+        if session_reads {
+            let known: HashSet<&str> = playlists
+                .iter()
+                .map(|playlist| playlist.uri.as_str())
+                .collect();
+            let missing: Vec<Playlist> = self
+                .rootlist
+                .iter()
+                .filter_map(|row| match row {
+                    crate::player::RootlistEntry::Playlist(uri)
+                        if !known.contains(uri.as_str()) =>
+                    {
+                        let id = uri.strip_prefix("spotify:playlist:")?;
+                        Some(Playlist {
+                            id: id.to_owned(),
+                            uri: uri.clone(),
+                            ..Default::default()
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            playlists.extend(missing);
+        }
         let mut unread = Vec::new();
         for playlist in playlists
             .iter_mut()
@@ -3066,6 +3097,7 @@ impl App {
                 Event::Soloist(update) => self.on_soloist(update),
                 Event::Auth(status) => self.handle_auth(status),
                 Event::Playback(status) => self.handle_playback(status),
+                Event::LibraryReads(status) => self.handle_library_reads(status),
                 Event::NetworkStatus(reachable) => {
                     let became_reachable = !self.network_reachable && reachable;
                     self.network_reachable = reachable;
@@ -3172,6 +3204,7 @@ impl App {
                         });
                         self.rootlist = rootlist.entries;
                         self.editable_by_grant = rootlist.editable;
+                        self.fill_blank_playlists();
                         if let Some(account_id) = account_id {
                             self.rootlist_cache = Some(CachedRootlist {
                                 account_id,
@@ -3623,48 +3656,8 @@ impl App {
                 self.local_device_id = Some(device_id.clone());
                 let became_ready = !self.local_ready;
                 self.local_ready = true;
-                if became_ready
-                    && self.home.requested
-                    && (!self.home.made_for_you_personalized
-                        || !self.home.made_for_you_session_requested)
-                {
-                    self.load_made_for_you(false);
-                }
                 if became_ready {
-                    self.reread_playlists_over_session();
-                    let artists: Vec<_> = self
-                        .artist_pages
-                        .iter()
-                        .filter(|(_, page)| {
-                            page.top_tracks_without_session
-                                && matches!(page.top_tracks, Loadable::Failed(_))
-                        })
-                        .map(|(id, _)| id.clone())
-                        .collect();
-                    for id in artists {
-                        self.request_artist_top_tracks(&id);
-                    }
-                    // The session reads Spotify's own feed of new releases,
-                    // which the Web API stand-in only approximates.
-                    if self.home.requested {
-                        self.load_new_releases();
-                    }
-                    self.load_hidden_songs();
-                    if self.settings.soloist_enabled {
-                        // Reads made before this separate approval could not
-                        // use Spotify's session. Retry visible missing data.
-                        if self.show_friends_panel {
-                            self.friends_generation += 1;
-                            self.friends_in_flight = false;
-                            self.refresh_friends();
-                        }
-                        if matches!(self.lyrics, Loadable::Loaded(None) | Loadable::Failed(_)) {
-                            self.lyrics = Loadable::NotLoaded;
-                            if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
-                                self.request_lyrics();
-                            }
-                        }
-                    }
+                    self.on_session_reads_ready();
                 }
                 self.replay_queued_play();
             }
@@ -3700,6 +3693,68 @@ impl App {
             LocalPlayback::Connecting | LocalPlayback::WaitingForNetwork => {}
         }
         self.local_playback = status;
+    }
+
+    /// Whether a session can read what only Spotify's own clients may:
+    /// local playback's, or the library session kept while Soloist plays.
+    pub fn session_reads(&self) -> bool {
+        self.local_ready || self.library_reads == crate::backend::LibraryReads::Ready
+    }
+
+    /// The library session kept alongside Soloist changed.
+    fn handle_library_reads(&mut self, status: crate::backend::LibraryReads) {
+        use crate::backend::LibraryReads;
+        let could = self.session_reads();
+        if let LibraryReads::Failed(message) = &status {
+            log::warn!("library session: {message}");
+        }
+        self.library_reads = status;
+        if !could && self.session_reads() {
+            self.on_session_reads_ready();
+        }
+    }
+
+    /// A session became able to read the library: everything read without
+    /// one is read again, so Spotify's own shelves and playlists appear.
+    fn on_session_reads_ready(&mut self) {
+        if self.home.requested
+            && (!self.home.made_for_you_personalized || !self.home.made_for_you_session_requested)
+        {
+            self.load_made_for_you(false);
+        }
+        self.reread_playlists_over_session();
+        let artists: Vec<_> = self
+            .artist_pages
+            .iter()
+            .filter(|(_, page)| {
+                page.top_tracks_without_session && matches!(page.top_tracks, Loadable::Failed(_))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in artists {
+            self.request_artist_top_tracks(&id);
+        }
+        // The session reads Spotify's own feed of new releases,
+        // which the Web API stand-in only approximates.
+        if self.home.requested {
+            self.load_new_releases();
+        }
+        self.load_hidden_songs();
+        if self.settings.soloist_enabled {
+            // Reads made before this separate approval could not
+            // use Spotify's session. Retry visible missing data.
+            if self.show_friends_panel {
+                self.friends_generation += 1;
+                self.friends_in_flight = false;
+                self.refresh_friends();
+            }
+            if matches!(self.lyrics, Loadable::Loaded(None) | Loadable::Failed(_)) {
+                self.lyrics = Loadable::NotLoaded;
+                if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+                    self.request_lyrics();
+                }
+            }
+        }
     }
 
     /// Whether the playlist list still waits for an answer, or failed to
@@ -6786,6 +6841,7 @@ impl App {
     }
 
     fn request_artist_top_tracks(&mut self, id: &str) {
+        let without_session = !self.session_reads();
         let Some(page) = self.artist_pages.get_mut(id) else {
             return;
         };
@@ -6793,7 +6849,7 @@ impl App {
         let generation = self.artist_top_tracks_generation;
         page.top_tracks_generation = generation;
         page.top_tracks = Loadable::Loading;
-        page.top_tracks_without_session = !self.local_ready;
+        page.top_tracks_without_session = without_session;
         self.backend.api(ApiRequest::ArtistTopTracks {
             id: id.to_owned(),
             generation,
@@ -6930,7 +6986,7 @@ impl App {
     /// Reads the songs hidden in Spotify's playlists, once per playback
     /// session.
     fn load_hidden_songs(&mut self) {
-        if self.hidden_songs_requested || !self.local_ready {
+        if self.hidden_songs_requested || !self.session_reads() {
             return;
         }
         self.hidden_songs_requested = true;
@@ -6944,7 +7000,7 @@ impl App {
     /// it on its own playlists, Discover Weekly and the other mixes made for
     /// the listener, and only the playback session can change it.
     pub fn can_hide_in(&self, playlist_uri: &str) -> bool {
-        self.local_ready
+        self.session_reads()
             && crate::util::uri_id(playlist_uri)
                 .filter(|_| playlist_uri.starts_with("spotify:playlist:"))
                 .and_then(|id| self.known_playlist(id))
@@ -6990,7 +7046,7 @@ impl App {
             self.home.awaiting += 1;
         }
         self.home.made_for_you_loading = true;
-        self.home.made_for_you_session_requested = self.local_ready;
+        self.home.made_for_you_session_requested = self.session_reads();
         if self.home.made_for_you.get().is_none() {
             self.home.made_for_you = Loadable::Loading;
         }
@@ -8132,7 +8188,7 @@ impl App {
     /// all. Until then the id stays shown, and scrolling in more rows by
     /// the same adder does not ask. Returns when the next ask is due.
     fn retry_user_names_when_due(&mut self, now: Instant) -> Option<Instant> {
-        if !self.local_ready || !self.network_reachable {
+        if !self.session_reads() || !self.network_reachable {
             return None;
         }
         let wait = |asked: u32| USER_NAME_RETRY * 2u32.pow(asked - 1);
@@ -8160,7 +8216,7 @@ impl App {
     /// again on a visit a minute later. Successful artist overviews are
     /// revalidated after ten minutes to discover newly announced countdowns.
     pub fn request_play_counts(&mut self, uri: &str) {
-        if !self.local_ready || !self.network_reachable {
+        if !self.session_reads() || !self.network_reachable {
             return;
         }
         let due = match self.play_count_reads.get(uri) {
@@ -9890,7 +9946,7 @@ impl App {
                 // The old Web API request may finish after the session became ready.
                 // Retry only reads started without it, so a persistent failure stops.
                 if result.is_err()
-                    && self.local_ready
+                    && self.session_reads()
                     && self
                         .artist_pages
                         .get(&id)
@@ -14194,7 +14250,7 @@ impl App {
             }
             Action::RequestPlayCounts(uri) => self.request_play_counts(&uri),
             Action::SetPrereleaseSaved { uri, saved } => {
-                if self.local_ready {
+                if self.session_reads() {
                     for page in self.album_pages.values_mut() {
                         if let Some(data) = &mut page.prerelease
                             && data.uri == uri
